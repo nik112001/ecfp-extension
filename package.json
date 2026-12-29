@@ -2,8 +2,9 @@
   "name": "ecfp-extension",
   "version": "0.1.0",
   "scripts": {
-    "build": "tsc",
-    "watch": "tsc --watch"
+    "build": "tsc && tsc -p tsconfig.background.json",
+    "watch": "tsc -p tsconfig.background.json && tsc --watch",
+    "test": "npm run build && node tests/browser.mjs"
   },
   "devDependencies": {
     "typescript": "^5.0.0"
