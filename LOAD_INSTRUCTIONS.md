@@ -6,10 +6,10 @@
 cd "/Users/nikhilkotta/Projects/eCFP Extension"
 npm install        # installs typescript (first time only)
 node make-icons.js # generates icons/icon16.png and icons/icon48.png
-npm run build      # runs tsc → produces dist/content.js
+npm run build      # runs tsc → produces dist/content.js and dist/background.js
 ```
 
-After a successful build you should see `dist/content.js` (non-empty).
+After a successful build you should see `dist/content.js` and `dist/background.js` (both non-empty).
 
 ## 2  Load the unpacked extension in Chrome
 
@@ -21,6 +21,7 @@ After a successful build you should see `dist/content.js` (non-empty).
    /Users/nikhilkotta/Projects/eCFP Extension/
    ```
 5. The "eCFP — Email Carbon Footprint" extension card should appear with a green icon.
+6. **Reload any Gmail or Outlook tab that was already open**; the widget only starts on a fresh page load.
 
 ## 3  Load the unpacked extension in Edge
 
@@ -31,16 +32,17 @@ After a successful build you should see `dist/content.js` (non-empty).
 
 ## 4  Test it
 
-1. Open Gmail (`mail.google.com`) or Outlook (`outlook.live.com` / `outlook.office.com`)
+1. Open Gmail (`mail.google.com`) or Outlook (`outlook.live.com` / `outlook.office.com` / `outlook.cloud.microsoft`)
 2. Click any email
 3. A small floating widget appears in the **bottom-right corner** showing the email's carbon footprint in g CO₂e
 4. The widget auto-updates every time you open a different email
-5. Click the **×** button to dismiss; it stays hidden until you reload the page
+5. While you write an email, the widget moves to the bottom-left and shows a live draft estimate
+6. Click the **×** button to hide the widget; click the eCFP toolbar icon to show or hide it again
 
 ## 5  After editing source files
 
-Re-run `npm run build` (or `npm run watch` for live recompilation), then go to
-`chrome://extensions` and click the **reload icon** on the eCFP card.
+Re-run `npm run build` (or `npm run watch` to rebuild `content.ts` on every save), then go to
+`chrome://extensions`, click the **reload icon** on the eCFP card, and reload the mail tab.
 
 ## Notes
 

@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outFile": "dist/background.js"
+  },
+  "include": ["src/background.ts"]
+}

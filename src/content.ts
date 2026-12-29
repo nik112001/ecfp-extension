@@ -2,6 +2,11 @@
 // eCFP — Email Carbon Footprint  |  content script (single-file, no imports)
 // ─────────────────────────────────────────────────────────────────────────────
 
+// The one Chrome API used here, typed by hand to avoid a dependency on @types/chrome
+declare const chrome: {
+  runtime: { onMessage: { addListener(listener: (message?: { type?: string }) => void): void } };
+};
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // §1  CALC ENGINE  (standalone copy — not imported from another project)
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -141,7 +146,7 @@ const WIDGET_CSS = `
   font-weight: 400;
 }
 .ecfp-badge {
-  display: inline-block;
+  width: fit-content;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.3px;
@@ -152,10 +157,13 @@ const WIDGET_CSS = `
 .ecfp-badge-low  { background: #dff6dd; color: #107c10; }
 .ecfp-badge-med  { background: #fff3cd; color: #856404; }
 .ecfp-badge-high { background: #fde7e9; color: #d13438; }
-.ecfp-factors {
+.ecfp-factors,
+.ecfp-driving {
   font-size: 10px;
   color: #605e5c;
   line-height: 1.55;
+}
+.ecfp-factors {
   border-top: 1px solid #f3f2f1;
   padding-top: 5px;
   margin-top: 2px;
@@ -165,16 +173,23 @@ const WIDGET_CSS = `
   color: #0078d4;
   font-style: italic;
 }
-.ecfp-calculating {
-  font-size: 11px;
-  color: #605e5c;
-  font-style: italic;
-  margin: 6px 0 2px;
-}
+.ecfp-idle,
 .ecfp-error-msg {
   font-size: 11px;
   color: #a19f9d;
   margin: 6px 0 2px;
+}
+.ecfp-tip {
+  font-size: 10px;
+  color: #323130;
+  line-height: 1.4;
+  margin-top: 5px;
+}
+.ecfp-note {
+  font-size: 9px;
+  color: #605e5c;
+  line-height: 1.35;
+  margin-top: 6px;
 }
 `;
 
@@ -188,586 +203,630 @@ function injectWidgetStyles(): void {
   } catch (_) { /* ignore */ }
 }
 
-function buildCloseButton(): string {
-  return `<button class="ecfp-close-btn" id="ecfp-close" title="Close">×</button>`;
+/** One line of the widget. Lines are plain data so two renders can be compared. */
+interface WidgetLine {
+  cls: string;
+  text: string;
+  unit?: string;   // smaller text after the main value
+  color?: string;
 }
 
-function renderCalculating(el: HTMLDivElement): void {
-  el.innerHTML = `
-    <div class="ecfp-header">
-      <span class="ecfp-label">eCFP</span>
-      ${buildCloseButton()}
-    </div>
-    <div class="ecfp-calculating">Calculating…</div>
-  `;
+let labelEl: HTMLSpanElement | null = null;
+let contentEl: HTMLDivElement | null = null;
+let lastRendered = "";
+
+/** Always textContent, never innerHTML, so nothing from an email can become markup. */
+function buildLine(line: WidgetLine): HTMLDivElement {
+  const div = document.createElement("div");
+  div.className = line.cls;
+  div.textContent = line.text;
+  if (line.color) div.style.color = line.color;
+  if (line.unit) {
+    const unit = document.createElement("span");
+    unit.className = "ecfp-value-unit";
+    unit.textContent = line.unit;
+    div.appendChild(unit);
+  }
+  return div;
 }
 
-function renderError(el: HTMLDivElement, msg: string): void {
-  el.innerHTML = `
-    <div class="ecfp-header">
-      <span class="ecfp-label">eCFP</span>
-      ${buildCloseButton()}
-    </div>
-    <div class="ecfp-error-msg">${msg}</div>
-  `;
+function render(lines: WidgetLine[], isCompose: boolean = false): void {
+  if (!labelEl || !contentEl) return;
+
+  // Skip identical content: we re-check often, and needless DOM writes would
+  // make the page do work for nothing.
+  const key = JSON.stringify([lines, isCompose]);
+  if (key === lastRendered) return;
+  lastRendered = key;
+
+  labelEl.className   = isCompose ? "ecfp-label-compose" : "ecfp-label";
+  labelEl.textContent = isCompose ? "eCFP · Composing" : "eCFP";
+  contentEl.replaceChildren(...lines.map(buildLine));
 }
 
-function renderResult(el: HTMLDivElement, r: CalcResult, isCompose: boolean = false): void {
-  const rCount = r.recipientCount;
-  const labelClass = isCompose ? "ecfp-label-compose" : "ecfp-label";
-  const labelText  = isCompose ? "eCFP · Composing" : "eCFP";
-  el.innerHTML = `
-    <div class="ecfp-header">
-      <span class="${labelClass}">${labelText}</span>
-      ${buildCloseButton()}
-    </div>
-    <div class="ecfp-value" style="color:${r.color}">
-      ${r.gCO2e.toFixed(2)}<span class="ecfp-value-unit"> g CO₂e</span>
-    </div>
-    <span class="ecfp-badge ecfp-badge-${r.tier}">${r.tierLabel}</span>
-    <div class="ecfp-factors">
-      <div>📦 ${r.sizeMB.toFixed(2)} MB · ${rCount} recipient${rCount !== 1 ? "s" : ""}</div>
-      <div>${r.drivingLine}</div>
-      ${isCompose ? '<div class="ecfp-live-tag">Live draft estimate</div>' : ""}
-    </div>
-  `;
+function tipFor(r: CalcResult, attachmentMB: number): string | null {
+  if (r.tier === "low") return null;
+  // Only one tip, and the attachment goes first: over 1 MB it is at least 95% of
+  // the total, while cutting the recipient multiplier (max 3x) saves two thirds at most.
+  if (attachmentMB > 1) return "💡 Share a link instead of attaching";
+  if (r.recipientCount > 5) return "💡 Trim the recipient list";
+  return null;
 }
 
-function attachCloseHandler(el: HTMLDivElement): void {
-  el.addEventListener("click", (e) => {
-    const t = e.target as HTMLElement;
-    if (t.id === "ecfp-close" || t.closest("#ecfp-close")) {
-      widgetDismissed = true;
-      el.classList.add("ecfp-hidden");
-    }
-  });
+function renderResult(r: CalcResult, attachmentMB: number, isCompose: boolean): void {
+  const n = r.recipientCount;
+  const tip = tipFor(r, attachmentMB);
+  const lines: WidgetLine[] = [
+    { cls: "ecfp-value", text: r.gCO2e.toFixed(2), unit: " g CO₂e", color: r.color },
+    { cls: `ecfp-badge ecfp-badge-${r.tier}`, text: r.tierLabel },
+    { cls: "ecfp-factors", text: `📦 ${r.sizeMB.toFixed(2)} MB · ${n} recipient${n !== 1 ? "s" : ""}` },
+    { cls: "ecfp-driving", text: r.drivingLine },
+  ];
+  if (isCompose) lines.push({ cls: "ecfp-live-tag", text: "Live draft estimate" });
+  if (tip) lines.push({ cls: "ecfp-tip", text: tip });
+  lines.push({ cls: "ecfp-note", text: "Illustrative estimate. Based on older figures that are under review." });
+  render(lines, isCompose);
 }
 
 function createWidget(): HTMLDivElement {
   injectWidgetStyles();
 
-  const existing = document.getElementById(WIDGET_ID) as HTMLDivElement | null;
-  if (existing) return existing;
-
   const el = document.createElement("div");
   el.id = WIDGET_ID;
-  renderCalculating(el);
-  attachCloseHandler(el);
 
-  try {
-    document.body.appendChild(el);
-  } catch (_) { /* body may not be ready yet */ }
+  // The header is built once and never replaced. A browser only fires "click" if
+  // mousedown and mouseup hit the same element, so re-creating × loses clicks.
+  const header = document.createElement("div");
+  header.className = "ecfp-header";
+  labelEl = document.createElement("span");
+  const close = document.createElement("button");
+  close.id = "ecfp-close";
+  close.className = "ecfp-close-btn";
+  close.type = "button";
+  close.title = "Close";
+  close.textContent = "×";
+  close.addEventListener("click", () => setWidgetHidden(true));
+  header.append(labelEl, close);
 
+  contentEl = document.createElement("div");
+  el.append(header, contentEl);
+  document.body.appendChild(el);
   return el;
 }
 
-function showCalculating(el: HTMLDivElement): void {
-  renderCalculating(el);
-}
-
-function showError(el: HTMLDivElement, msg: string): void {
-  renderError(el, msg);
-}
-
-function updateWidget(el: HTMLDivElement, result: CalcResult, isCompose: boolean = false): void {
-  renderResult(el, result, isCompose);
+function setWidgetHidden(hidden: boolean): void {
+  widgetDismissed = hidden;
+  widgetEl?.classList.toggle("ecfp-hidden", hidden);
+  if (!hidden) refresh(); // nothing was calculated while hidden
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// §3  EMAIL META EXTRACTION  (read mode)
+// §3  PAGE SELECTORS
+// Gmail and Outlook publish no stable markup, so when a site changes its layout
+// this is the place to fix.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const GMAIL = {
+  subject:         "h2.hP",
+  message:         ".adn",                      // an expanded message; collapsed ones have no .adn
+  messageBody:     ".a3s.aiL, .ii.gt, .a3s",
+  sender:          ".gD[email]",
+  recipients:      ".g2[email], .wX span[email]",
+  readTile:        ".aZo, [download_url]",
+  composeBody:     "[g_editable='true'], .Am.Al.editable, [contenteditable='true'][aria-label*='Message Body']",
+  composeRoots:    ["[role='dialog']", ".M9", ".ip"],  // popup, then inline reply
+  composeFields:   "[name='subjectbox'], .aoD, .fX, [name='to']",
+  subjectBox:      "[name='subjectbox']",
+  composeChips:    "span[email], [data-hovercard-id*='@']:not(img)", // img = the user's own avatar
+  composeTile:     ".dL, [aria-label^='Attachment:']",
+  composeTileName: ".vI",                       // the size is its sibling, "(120K)"
+  quoted:          ".gmail_quote",
+  // Where the signed-in address can be found
+  fromField:       "input[name='from']",
+  account:         "a[aria-label*='@'][href*='accounts.google.com'], [aria-label^='Google Account'], header a[aria-label*='@']",
+};
+
+// ▼▼▼ OUTLOOK SELECTORS ▼▼▼
+// Only the MailReadCompose pane has been seen on the real site. Everything else
+// here is a best guess until the layout of an open email has been captured.
+const OUTLOOK = {
+  panes: [                                      // tried in this order
+    "[data-app-section='ReadingPane']",
+    "[data-app-section='MailReadCompose']",     // seen on outlook.live.com; holds reading AND composing
+    "[role='main']",
+  ],
+  heading:        "[role='heading'], h1",
+  messageBody:    "[role='document'], [data-testid='EmailBody'], [aria-label*='message body' i]",
+  sender:         "[data-testid*='sender' i], .OZZZK, [aria-label^='From:' i]",
+  recipients:     "[data-testid*='recipient' i], ._EType_RECIPIENT_ENTITY",
+  recipientLines: "[aria-label^='To:' i], [aria-label^='Cc:' i], [aria-label^='Bcc:' i]",
+  addresses:      "span[title*='@'], a[href^='mailto:']",
+  tiles:          "[role='listbox'][aria-label*='attachment' i] [role='option']",
+  looseTiles:     "[data-testid*='attachment' i], [aria-label*='attachment' i]",
+  editable:       "[contenteditable='true']",
+  composeRoots:   "[data-testid='ComposeSurface'], [role='dialog']",
+  subjectField:   ":is(input, [contenteditable='true']):is([aria-label*='subject' i], [placeholder*='subject' i]), [data-testid='subject-field']",
+  // Must be the field itself: the "To: Bob" line of an open email must not match.
+  recipientField: ":is(input, button, [role='button'], [contenteditable='true']):is([aria-label='To' i], [aria-label='To:' i], [aria-label^='To recipients' i])",
+  // Where the signed-in address can be found
+  fromField:      "button[aria-label^='From' i], [data-testid*='from' i]",
+  account:        "#mectrl_currentAccount_secondary, #mectrl_main_trigger, #O365_MainLink_Me, [aria-label^='Account manager' i]",
+  folderAccount:  "[role='tree'] [title*='@'], [role='navigation'] [role='treeitem'][title*='@']",
+};
+// ▲▲▲ OUTLOOK SELECTORS ▲▲▲
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// §4  SHARED HELPERS
 // ═══════════════════════════════════════════════════════════════════════════════
 
 interface EmailMeta {
-  subject: string;
-  senderDomain: string;
   recipientCount: number;
   sizeMB: number;
+  attachmentMB: number;
   isIntranet: boolean;
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function domainFrom(emailOrText: string): string {
-  const m = emailOrText.match(/@([\w.-]+)/);
-  return m ? m[1].toLowerCase() : "";
+/** `email` is "" when the page shows only a name. */
+interface Person {
+  name: string;
+  email: string;
 }
 
-function textLengthToMB(len: number): number {
-  return len / (1024 * 1024);
+function emailFrom(text: string | null | undefined): string {
+  const m = (text ?? "").match(/[\w.+'-]+@[\w-]+(?:\.[\w-]+)+/);
+  return m ? m[0].toLowerCase() : "";
 }
 
-function parseAttachmentSize(text: string): number {
-  const mb = text.match(/([\d.]+)\s*mb/i);
-  if (mb) return parseFloat(mb[1]);
-  const kb = text.match(/([\d.]+)\s*kb/i);
-  if (kb) return parseFloat(kb[1]) / 1024;
-  return 0.5;
+function domainOf(email: string): string {
+  return email.slice(email.indexOf("@") + 1);
 }
 
-// ── Gmail read ────────────────────────────────────────────────────────────────
+function queryAll(root: ParentNode, selector: string): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(selector));
+}
+
+/** Both sites can keep closed drafts and old emails in the DOM, only hidden. */
+function isElementVisible(el: HTMLElement): boolean {
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
+}
+
+function outermost(els: HTMLElement[]): HTMLElement[] {
+  return els.filter((el) => !els.some((other) => other !== el && other.contains(el)));
+}
+
+/** De-duplicates by address, or by name when there is no address. */
+function uniquePeople(people: Person[]): Person[] {
+  const byKey = new Map<string, Person>();
+  people.filter((p) => p.email).forEach((p) => byKey.set(p.email, p));
+  const namesWithEmail = new Set([...byKey.values()].map((p) => p.name.toLowerCase()));
+  people.filter((p) => !p.email && p.name).forEach((p) => {
+    const name = p.name.toLowerCase();
+    if (!namesWithEmail.has(name)) byKey.set(name, p);
+  });
+  return [...byKey.values()];
+}
+
+/** The internal discount needs proof: an unknown sender or recipient means internet. */
+function isInternal(senderEmail: string, recipients: Person[]): boolean {
+  return senderEmail !== "" && recipients.length > 0 &&
+    recipients.every((p) => p.email !== "" && domainOf(p.email) === domainOf(senderEmail));
+}
+
+function buildMeta(senderEmail: string, recipients: Person[], bodyLen: number, attachmentMB: number): EmailMeta {
+  return {
+    recipientCount: Math.max(recipients.length, 1),
+    sizeMB: Math.max(bodyLen / (1024 * 1024) + attachmentMB, 0.01),
+    attachmentMB,
+    isIntranet: isInternal(senderEmail, recipients),
+  };
+}
+
+// ── Attachment sizes ──────────────────────────────────────────────────────────
+
+const DEFAULT_ATTACHMENT_MB = 0.5; // used only when a tile shows no size
+const SIZE = "(\\d[\\d.,]*)\\s*(bytes?|[kmg]b?|b)";
+// A size must be the whole text ("2 MB", "(2,048K)") or come right after a file
+// extension ("a.pdf (120K)"). That is what stops "report 5 MB.pdf" from counting.
+const SIZE_ALONE      = new RegExp(`^\\(?\\s*${SIZE}\\s*\\)?$`, "i");
+const SIZE_AFTER_NAME = new RegExp(`\\.[a-z0-9]{1,5}[\\s(,•·-]+${SIZE}\\b(?!\\.\\w)`, "i");
+const FILE_NAME       = /^\S.*\.[a-z0-9]{1,5}$/i;
+
+function sizeToMB(match: RegExpMatchArray): number {
+  // "2,048K" uses a thousands comma, "1,5 MB" a decimal one
+  const n = parseFloat(match[1].replace(/,(?=\d{3}(?!\d))/g, "").replace(",", "."));
+  switch (match[2][0].toLowerCase()) {
+    case "g": return n * 1024;
+    case "m": return n;
+    case "k": return n / 1024;
+    default:  return n / (1024 * 1024);
+  }
+}
+
+/** Text sitting directly in each element, so nested wrappers do not repeat it. */
+function ownTexts(root: HTMLElement): string[] {
+  return [root, ...queryAll(root, "*")]
+    .map((el) => Array.from(el.childNodes)
+      .filter((n) => n.nodeType === Node.TEXT_NODE)
+      .map((n) => n.textContent ?? "").join("").trim())
+    .filter(Boolean);
+}
+
+function labelsOf(el: HTMLElement): string[] {
+  return [el.getAttribute("aria-label"), el.getAttribute("title")].filter((s): s is string => !!s);
+}
+
+function tileMB(tile: HTMLElement): number {
+  const texts = ownTexts(tile);
+  // Last match, because both sites show the size after the name
+  const alone = texts.map((t) => t.match(SIZE_ALONE)).filter((m) => m !== null).pop();
+  if (alone) return sizeToMB(alone);
+  for (const text of [...texts, ...labelsOf(tile)]) {
+    const m = text.match(SIZE_AFTER_NAME);
+    if (m) return sizeToMB(m);
+  }
+  return DEFAULT_ATTACHMENT_MB;
+}
+
+/** Counts each file once, however many matching elements its tile is made of. */
+function sumTiles(tiles: HTMLElement[]): number {
+  return outermost([...new Set(tiles)]).reduce((sum, tile) => sum + tileMB(tile), 0);
+}
+
+// ── Drafts ────────────────────────────────────────────────────────────────────
+
+interface Draft {
+  root: HTMLElement;
+  body: HTMLElement | null;
+}
+
+/** With several drafts open, use the one being typed in, else the last one. */
+function pickDraft(drafts: Draft[]): Draft | null {
+  return drafts.find((d) => d.root.contains(document.activeElement)) ?? drafts[drafts.length - 1] ?? null;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// §5  GMAIL
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function gmailPeople(els: HTMLElement[]): Person[] {
+  return uniquePeople(els.map((el) => ({
+    name: el.textContent?.trim() ?? "",
+    email: emailFrom(el.getAttribute("email") ?? el.getAttribute("data-hovercard-id")),
+  })));
+}
 
 function extractGmail(): EmailMeta | null {
-  try {
-    const subjectEl = document.querySelector<HTMLElement>("h2.hP");
-    if (!subjectEl || !subjectEl.textContent?.trim()) return null;
-    const subject = subjectEl.textContent.trim();
+  const subject = queryAll(document, GMAIL.subject).find(isElementVisible);
+  if (!subject) return null;
 
-    let senderDomain = "";
-    const senderEl = document.querySelector<HTMLElement>(".gD[email]");
-    if (senderEl) senderDomain = domainFrom(senderEl.getAttribute("email") ?? "");
-    if (!senderDomain) {
-      const goEl = document.querySelector<HTMLElement>(".go");
-      if (goEl) senderDomain = domainFrom(goEl.textContent ?? "");
-    }
+  // Everything below is read from ONE message. Mixing the first body with the
+  // whole thread's recipients would describe an email nobody sent.
+  const message = queryAll(document, GMAIL.message).filter(isElementVisible).pop()
+    ?? subject.closest<HTMLElement>("[role='main']") ?? document.body;
 
-    const recipientDomains: string[] = [];
-    document.querySelectorAll<HTMLElement>(".g2[email]").forEach((el) => {
-      recipientDomains.push(domainFrom(el.getAttribute("email") ?? ""));
-    });
-    if (recipientDomains.length === 0) {
-      document.querySelectorAll<HTMLElement>(".wX span[email]").forEach((el) => {
-        recipientDomains.push(domainFrom(el.getAttribute("email") ?? ""));
-      });
-    }
-    const recipientCount = Math.max(recipientDomains.length, 1);
-
-    let bodyLen = 0;
-    const bodyEl =
-      document.querySelector(".a3s.aiL") ??
-      document.querySelector(".ii.gt") ??
-      document.querySelector(".a3s");
-    if (bodyEl) bodyLen = (bodyEl.textContent ?? "").length;
-
-    let attachMB = 0;
-    const attEls = document.querySelectorAll<HTMLElement>(".aZo .aV3, .aQH span");
-    attEls.forEach((el) => { attachMB += parseAttachmentSize(el.textContent ?? ""); });
-    const tileCt = document.querySelectorAll(".aZo").length;
-    if (tileCt > 0 && attachMB === 0) attachMB = tileCt * 0.5;
-
-    const sizeMB = Math.max(textLengthToMB(bodyLen) + attachMB, 0.01);
-    const isIntranet =
-      senderDomain.length > 0 &&
-      recipientDomains.length > 0 &&
-      recipientDomains.every((d) => d === senderDomain);
-
-    return { subject, senderDomain, recipientCount, sizeMB, isIntranet };
-  } catch (_) {
-    return null;
-  }
+  const body = message.querySelector<HTMLElement>(GMAIL.messageBody);
+  return buildMeta(
+    emailFrom(message.querySelector(GMAIL.sender)?.getAttribute("email")),
+    gmailPeople(queryAll(message, GMAIL.recipients)),
+    (body?.textContent ?? "").length,
+    sumTiles(queryAll(message, GMAIL.readTile)),
+  );
 }
 
-// ── Outlook read ──────────────────────────────────────────────────────────────
-
-function extractOutlook(): EmailMeta | null {
-  try {
-    const pane =
-      document.querySelector<HTMLElement>("[data-app-section='ReadingPane']") ??
-      document.querySelector<HTMLElement>("[role='main']");
-    if (!pane) return null;
-
-    const headingEl =
-      pane.querySelector<HTMLElement>("[role='heading'][aria-level='1']") ??
-      pane.querySelector<HTMLElement>("h1") ??
-      pane.querySelector<HTMLElement>("[role='heading']");
-    if (!headingEl || !headingEl.textContent?.trim()) return null;
-    const subject = headingEl.textContent.trim();
-
-    let senderDomain = "";
-    const senderEl =
-      pane.querySelector<HTMLElement>("[data-testid*='sender']") ??
-      pane.querySelector<HTMLElement>("[data-testid='SenderName']") ??
-      pane.querySelector<HTMLElement>(".OZZZK");
-    if (senderEl) {
-      const raw =
-        senderEl.getAttribute("title") ??
-        senderEl.getAttribute("aria-label") ??
-        senderEl.textContent ?? "";
-      senderDomain = domainFrom(raw);
-    }
-
-    const recipientDomains: string[] = [];
-    pane.querySelectorAll<HTMLElement>("[data-testid*='recipient']").forEach((el) => {
-      const raw =
-        el.getAttribute("title") ??
-        el.getAttribute("aria-label") ??
-        el.textContent ?? "";
-      const d = domainFrom(raw);
-      if (d) recipientDomains.push(d);
-    });
-    if (recipientDomains.length === 0) {
-      pane.querySelectorAll<HTMLAnchorElement>("a[href^='mailto:']").forEach((el) => {
-        const d = domainFrom(el.href.replace("mailto:", ""));
-        if (d) recipientDomains.push(d);
-      });
-    }
-    const recipientCount = Math.max(recipientDomains.length, 1);
-
-    let bodyLen = 0;
-    const bodyEl =
-      pane.querySelector<HTMLElement>("[role='document']") ??
-      pane.querySelector<HTMLElement>("[data-testid='EmailBody']") ??
-      pane.querySelector<HTMLElement>("[aria-label*='message']");
-    if (bodyEl) bodyLen = (bodyEl.textContent ?? "").length;
-
-    let attachMB = 0;
-    const attEls = pane.querySelectorAll<HTMLElement>(
-      "[data-testid*='attachment'], [aria-label*='attachment'], [aria-label*='Attachment']"
-    );
-    attEls.forEach((el) => { attachMB += parseAttachmentSize(el.textContent ?? ""); });
-    if (attEls.length > 0 && attachMB === 0) attachMB = attEls.length * 0.5;
-
-    const sizeMB = Math.max(textLengthToMB(bodyLen) + attachMB, 0.01);
-    const isIntranet =
-      senderDomain.length > 0 &&
-      recipientDomains.length > 0 &&
-      recipientDomains.every((d) => d === senderDomain);
-
-    return { subject, senderDomain, recipientCount, sizeMB, isIntranet };
-  } catch (_) {
-    return null;
+function gmailOwnAddress(compose: HTMLElement): string {
+  // The draft's own From field first: it is right even when sending from an alias
+  const from = emailFrom(compose.querySelector<HTMLInputElement>(GMAIL.fromField)?.value);
+  if (from) return from;
+  for (const el of queryAll(document, GMAIL.account)) {
+    const email = emailFrom(el.getAttribute("aria-label"));
+    if (email) return email;
   }
+  // Tab title is "<subject> - me@acme.com - Acme Mail". Anchored to the end,
+  // because the subject could contain someone else's address.
+  return emailFrom(document.title.match(/ - (\S+@\S+) - [^@]*$/)?.[1]);
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// §3b  COMPOSE META EXTRACTION
-// ═══════════════════════════════════════════════════════════════════════════════
-
-// ── Gmail compose ─────────────────────────────────────────────────────────────
-
-function isElementVisible(el: HTMLElement): boolean {
-  // Gmail keeps [name='subjectbox'] in the DOM even when compose is closed (hidden).
-  // Check it actually has dimensions — display:none / visibility:hidden elements have 0.
-  const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
-}
-
-function findGmailComposeDialog(): Element | null {
-  const subjectEl = document.querySelector<HTMLElement>("[name='subjectbox']");
-  // Must be visible — Gmail hides this element when compose is not open
-  if (subjectEl && isElementVisible(subjectEl)) {
-    const dialogAncestor = subjectEl.closest("[role='dialog']");
-    if (dialogAncestor) return dialogAncestor;
-    const apContainer = subjectEl.closest(".nH");
-    if (apContainer) return apContainer;
-    return subjectEl.parentElement ?? subjectEl;
+function findGmailDraft(): Draft | null {
+  const drafts: Draft[] = [];
+  // Start from the editable body, not the subject box: inline replies have no
+  // visible subject. The compose fields check keeps out other text boxes (chat).
+  for (const body of queryAll(document, GMAIL.composeBody).filter(isElementVisible)) {
+    const root = GMAIL.composeRoots
+      .map((selector) => body.closest<HTMLElement>(selector))
+      .find((el) => el?.querySelector(GMAIL.composeFields));
+    if (root) drafts.push({ root, body });
   }
-  return null;
+  if (drafts.length > 0) return pickDraft(drafts);
+
+  // Fallback if Gmail renames the body: a visible subject box still means composing
+  const subject = queryAll(document, GMAIL.subjectBox).find(isElementVisible);
+  const root = subject?.closest<HTMLElement>("[role='dialog']") ?? subject?.closest<HTMLElement>(".nH") ?? subject?.parentElement;
+  return root ? { root, body: null } : null;
 }
 
 function extractGmailCompose(): EmailMeta | null {
-  try {
-    const dialog = findGmailComposeDialog();
-    if (!dialog) return null;
+  const draft = findGmailDraft();
+  if (!draft) return null;
+  const { root, body } = draft;
 
-    // Recipients — chips inside the compose area only.
-    // IMPORTANT: scope to dialog to avoid picking up span[email] from the inbox list.
-    const recipientDomains: string[] = [];
-    // To field chips use span[email] but only within the compose header (above the body)
-    const composeHeader = dialog.querySelector<HTMLElement>(".aoD, .fX, [jsaction*='removechip']")
-      ?? dialog;
-    composeHeader.querySelectorAll<HTMLElement>("span[email]").forEach((el) => {
-      const d = domainFrom(el.getAttribute("email") ?? "");
-      if (d) recipientDomains.push(d);
-    });
-    // Fallback: data-hovercard-id scoped to compose header
-    if (recipientDomains.length === 0) {
-      composeHeader.querySelectorAll<HTMLElement>("[data-hovercard-id]").forEach((el) => {
-        const raw = el.getAttribute("data-hovercard-id") ?? "";
-        if (raw.includes("@")) {
-          const d = domainFrom(raw);
-          if (d) recipientDomains.push(d);
-        }
-      });
-    }
-    const recipientCount = Math.max(recipientDomains.length, 1);
+  // Gmail holds recipients twice (summary line and chips) and hides one of them,
+  // so prefer what is visible. Text inside the body is never a recipient.
+  const chips = queryAll(root, GMAIL.composeChips).filter((el) => !body?.contains(el));
+  const visible = chips.filter(isElementVisible);
 
-    // Body — use innerHTML length (includes markup) as a closer proxy to actual
-    // email bytes than textContent, which strips all tags and underestimates size.
-    let bodyLen = 0;
-    const bodyEl =
-      dialog.querySelector<HTMLElement>("[g_editable='true']") ??
-      dialog.querySelector<HTMLElement>(".Am.Al.editable") ??
-      dialog.querySelector<HTMLElement>("[aria-label*='Message Body']") ??
-      dialog.querySelector<HTMLElement>("[role='textbox']");
-    if (bodyEl) bodyLen = (bodyEl.innerHTML ?? bodyEl.textContent ?? "").length;
-    console.debug("[eCFP compose/gmail] bodyEl found:", !!bodyEl, "bodyLen:", bodyLen);
-
-    // Attachments inside compose
-    let attachMB = 0;
-    const attEls = dialog.querySelectorAll<HTMLElement>(".brc .vI, [data-tooltip*='attachment']");
-    attEls.forEach((el) => { attachMB += parseAttachmentSize(el.textContent ?? ""); });
-    if (attEls.length > 0 && attachMB === 0) attachMB = attEls.length * 0.5;
-
-    const sizeMB = Math.max(textLengthToMB(bodyLen) + attachMB, 0.01);
-
-    // isIntranet: all recipients share a single domain
-    const uniqueDomains = [...new Set(recipientDomains.filter(Boolean))];
-    const isIntranet = uniqueDomains.length === 1;
-
-    console.debug("[eCFP compose/gmail] recipients:", recipientCount, "bodyLen:", bodyLen, "attachMB:", attachMB);
-    return { subject: "(composing)", senderDomain: "", recipientCount, sizeMB, isIntranet };
-  } catch (_) {
-    return null;
+  // innerHTML length is closer to the bytes sent than plain text. The quoted
+  // email is left out: Gmail adds it to the draft only once "..." is expanded,
+  // and the number should not jump because of that click.
+  let bodyLen = 0;
+  if (body) {
+    bodyLen = body.innerHTML.length;
+    outermost(queryAll(body, GMAIL.quoted)).forEach((q) => { bodyLen -= q.outerHTML.length; });
   }
+
+  // From each file name go up to its tile, because the size sits next to the name
+  const tiles = [
+    ...queryAll(root, GMAIL.composeTile),
+    ...queryAll(root, GMAIL.composeTileName).map((el) => el.parentElement ?? el),
+  ].filter((el) => !body?.contains(el));
+
+  return buildMeta(
+    gmailOwnAddress(root),
+    gmailPeople(visible.length > 0 ? visible : chips),
+    bodyLen,
+    sumTiles(tiles),
+  );
 }
 
-// ── Outlook compose ───────────────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════════
+// §6  OUTLOOK
+// ═══════════════════════════════════════════════════════════════════════════════
 
-function findOutlookComposeDialog(): Element | null {
-  // ComposeSurface data-testid
-  const cs = document.querySelector("[data-testid='ComposeSurface']");
-  if (cs) return cs;
+const ACTION_LABEL = /^(add|attach|browse|collapse|delete|download|expand|more|open|preview|remove|save|show|view)\b/i;
 
-  // aria-label containing "New message" or "message"
-  const labeled =
-    document.querySelector<HTMLElement>("[aria-label*='New message']") ??
-    document.querySelector<HTMLElement>("[aria-label*='new message']");
-  if (labeled) return labeled;
+/** "Remove Bob" or "Download report.pdf" is a control, not a person or a file. */
+function isActionButton(el: HTMLElement): boolean {
+  return el.matches("button, [role='button']") &&
+    ACTION_LABEL.test(el.getAttribute("aria-label") ?? el.textContent?.trim() ?? "");
+}
 
-  // Fallback: a dialog that contains a subject input
-  const dialogs = document.querySelectorAll<HTMLElement>("[role='dialog']");
-  for (const d of Array.from(dialogs)) {
-    if (
-      d.querySelector("input[aria-label='Subject']") ||
-      d.querySelector("input[placeholder*='Subject']") ||
-      d.querySelector("[data-testid='subject-field']")
-    ) {
-      return d;
+// ── People ────────────────────────────────────────────────────────────────────
+
+/** Reads one name, or a "To: Bob Ray; Cy Poe; +3 others" line. Splits on ";" only: "Ray, Bob" is one person. */
+function parsePeople(text: string, emailHint = ""): Person[] {
+  const parts = text.replace(/[\u200B-\u200D\uFEFF×✕]/g, "").replace(/^\s*(to|cc|bcc):/i, "").split(";");
+  return parts.flatMap((part): Person[] => {
+    const name = part.replace(/<.*>/, "").trim();
+    const email = emailFrom(part) || (parts.length === 1 ? emailHint : "");
+    if (!email && (!name || /^(to|cc|bcc|recipients?)$/i.test(name))) return []; // only a field label
+    const others = name.match(/^(?:and |\+ ?)?(\d+) (?:others?|more)$/i);
+    if (others) {
+      return Array.from({ length: Number(others[1]) }, (_, i) => ({ name: `(other ${i + 1})`, email: "" }));
+    }
+    return [{ name, email }];
+  });
+}
+
+function personFrom(el: HTMLElement): Person[] {
+  const email = [el, ...queryAll(el, "[title*='@'], [aria-label*='@'], a[href^='mailto:']")]
+    .map((h) => [...labelsOf(h), h.getAttribute("href")].map(emailFrom).find(Boolean))
+    .find(Boolean);
+  return parsePeople(el.textContent?.trim() || labelsOf(el)[0] || "", email);
+}
+
+/** Matches can be nested (list > chip > name). Go into an element only if it holds several people. */
+function peopleFrom(els: HTMLElement[]): Person[] {
+  return uniquePeople(outermost(els).flatMap((el) => {
+    const inner = els.filter((other) => other !== el && el.contains(other));
+    const innerPeople = inner.length > 0 ? peopleFrom(inner) : [];
+    return innerPeople.length > 1 ? innerPeople : personFrom(el);
+  }));
+}
+
+function outlookRecipients(root: HTMLElement, body: HTMLElement | null, senderEmail: string): Person[] {
+  const outsideBody = (selector: string) =>
+    queryAll(root, selector).filter((el) => !body?.contains(el) && !isActionButton(el));
+
+  const direct = peopleFrom(outsideBody(OUTLOOK.recipients));
+  if (direct.length > 0) return direct;
+  const lines = uniquePeople(outsideBody(OUTLOOK.recipientLines).flatMap((el) => parsePeople(el.getAttribute("aria-label") ?? "")));
+  if (lines.length > 0) return lines;
+  // Last resort: any address in the header, which can include the sender's
+  return peopleFrom(outsideBody(OUTLOOK.addresses)).filter((p) => p.email !== senderEmail);
+}
+
+// ── Attachments ───────────────────────────────────────────────────────────────
+
+/** The loose selector matches lists, tiles and parts of tiles; reduce that to one element per file. */
+function onePerFile(els: HTMLElement[]): HTMLElement[] {
+  return outermost(els).flatMap((el) => {
+    const texts = ownTexts(el);
+    const sizes = texts.filter((t) => SIZE_ALONE.test(t)).length;
+    const names = new Set(texts.filter((t) => FILE_NAME.test(t) || SIZE_AFTER_NAME.test(t))).size;
+    const inner = els.filter((other) => other !== el && el.contains(other));
+    if (inner.length > 0 && Math.max(sizes, names) > 1) return onePerFile(inner); // a list of files
+    const labelled = labelsOf(el).some((t) => /\.[a-z0-9]{1,5}\b/i.test(t));
+    return sizes > 0 || names > 0 || labelled ? [el] : []; // else e.g. an "Attachments" heading
+  });
+}
+
+function outlookAttachmentMB(root: HTMLElement, body: HTMLElement | null): number {
+  const outsideBody = (selector: string) =>
+    queryAll(root, selector).filter((el) => !body?.contains(el) &&
+      // The tile itself may be a button ("Open report.pdf"); a visible size gives it away
+      (!isActionButton(el) || ownTexts(el).some((t) => SIZE_ALONE.test(t))));
+  const tiles = outsideBody(OUTLOOK.tiles);
+  return sumTiles(tiles.length > 0 ? tiles : onePerFile(outsideBody(OUTLOOK.looseTiles)));
+}
+
+// ── Read ──────────────────────────────────────────────────────────────────────
+
+function extractOutlook(): EmailMeta | null {
+  const pane = OUTLOOK.panes
+    .map((selector) => queryAll(document, selector).find(isElementVisible))
+    .find((el) => el !== undefined);
+  if (!pane) return null;
+
+  const bodies = outermost(queryAll(pane, OUTLOOK.messageBody).filter(isElementVisible));
+  const body = bodies[bodies.length - 1] ?? null;
+
+  // In a conversation, widen from the last body until just before the next
+  // message would be included, so all values come from one message.
+  let message = pane;
+  if (body && bodies.length > 1) {
+    message = body;
+    while (message.parentElement && bodies.filter((b) => message.parentElement!.contains(b)).length === 1) {
+      message = message.parentElement;
     }
   }
-  return null;
+
+  const senderEl = queryAll(message, OUTLOOK.sender).find((el) => !body?.contains(el));
+  const senderEmail = senderEl ? personFrom(senderEl)[0]?.email ?? "" : "";
+  const recipients = outlookRecipients(message, body, senderEmail);
+
+  // The pane exists even with no email open, so ask for real signs of an email
+  const hasHeader = pane.querySelector(OUTLOOK.heading) !== null && (senderEl !== undefined || recipients.length > 0);
+  if (!body && !hasHeader) return null;
+
+  return buildMeta(senderEmail, recipients, (body?.textContent ?? "").length, outlookAttachmentMB(message, body));
+}
+
+// ── Compose ───────────────────────────────────────────────────────────────────
+
+function outlookOwnAddress(compose: HTMLElement): string {
+  for (const el of [...queryAll(compose, OUTLOOK.fromField), ...queryAll(document, OUTLOOK.account)]) {
+    const email = [...labelsOf(el), el.textContent].map(emailFrom).find(Boolean);
+    if (email) return email;
+  }
+  // The folder list can also show shared mailboxes, so trust it only if it names one address
+  const listed = new Set(queryAll(document, OUTLOOK.folderAccount).map((el) => emailFrom(el.getAttribute("title"))).filter(Boolean));
+  return listed.size === 1 ? [...listed][0] : "";
+}
+
+/** Finds the part of the page that holds one draft, or null if `body` is not an email draft. */
+function outlookDraftRoot(body: HTMLElement): HTMLElement | null {
+  const hasField = (el: HTMLElement) =>
+    [...queryAll(el, OUTLOOK.subjectField), ...queryAll(el, OUTLOOK.recipientField)].some(isElementVisible);
+
+  const known = body.closest<HTMLElement>(OUTLOOK.composeRoots);
+  if (known) return hasField(known) ? known : null;
+
+  // Unknown layout: widen from the body to the whole pane, so the recipient and
+  // attachment rows are included, but stop before an email that is being replied to.
+  const pane = body.closest<HTMLElement>("[role='main']");
+  const otherBodies = queryAll(document, OUTLOOK.messageBody)
+    .filter((el) => !el.contains(body) && !body.contains(el) && isElementVisible(el));
+  let root = body;
+  while (root !== pane && root.parentElement && root.parentElement !== document.body &&
+         !otherBodies.some((el) => root.parentElement!.contains(el))) {
+    root = root.parentElement;
+    if (!pane && hasField(root)) break; // no pane to limit us, so take the smallest match
+  }
+  return hasField(root) ? root : null;
+}
+
+function findOutlookDraft(): Draft | null {
+  const drafts: Draft[] = [];
+  // Needs a visible editable body AND a subject or To field; a "New message"
+  // button or a search box alone must not count as composing.
+  for (const body of queryAll(document, OUTLOOK.editable).filter(isElementVisible)) {
+    // Outlook's To/Cc/Subject fields can be editable elements too
+    if (/^(to|cc|bcc|from|search|(add a )?subject)\b/i.test(body.getAttribute("aria-label") ?? "")) continue;
+    const root = outlookDraftRoot(body);
+    if (root) drafts.push({ root, body });
+  }
+  return pickDraft(drafts);
 }
 
 function extractOutlookCompose(): EmailMeta | null {
-  try {
-    const dialog = findOutlookComposeDialog();
-    if (!dialog) return null;
-
-    // Recipients
-    const recipientDomains: string[] = [];
-    dialog.querySelectorAll<HTMLElement>("[data-testid*='recipient']").forEach((el) => {
-      const raw =
-        el.getAttribute("title") ??
-        el.getAttribute("aria-label") ??
-        el.textContent ?? "";
-      const d = domainFrom(raw);
-      if (d) recipientDomains.push(d);
-    });
-    if (recipientDomains.length === 0) {
-      dialog.querySelectorAll<HTMLElement>("span[title*='@']").forEach((el) => {
-        const d = domainFrom(el.getAttribute("title") ?? "");
-        if (d) recipientDomains.push(d);
-      });
-    }
-    if (recipientDomains.length === 0) {
-      dialog.querySelectorAll<HTMLAnchorElement>("a[href^='mailto:']").forEach((el) => {
-        const d = domainFrom(el.href.replace("mailto:", ""));
-        if (d) recipientDomains.push(d);
-      });
-    }
-    const recipientCount = Math.max(recipientDomains.length, 1);
-
-    // Body
-    let bodyLen = 0;
-    const bodyEl =
-      dialog.querySelector<HTMLElement>("[aria-label*='Message body']") ??
-      dialog.querySelector<HTMLElement>("[aria-label*='message body']") ??
-      dialog.querySelector<HTMLElement>("[role='textbox']");
-    if (bodyEl) bodyLen = (bodyEl.textContent ?? "").length;
-
-    // Attachments
-    let attachMB = 0;
-    const attEls = dialog.querySelectorAll<HTMLElement>("[data-testid*='attachment']");
-    attEls.forEach((el) => { attachMB += parseAttachmentSize(el.textContent ?? ""); });
-    if (attEls.length > 0 && attachMB === 0) attachMB = attEls.length * 0.5;
-
-    const sizeMB = Math.max(textLengthToMB(bodyLen) + attachMB, 0.01);
-    const uniqueDomains = [...new Set(recipientDomains.filter(Boolean))];
-    const isIntranet = uniqueDomains.length === 1;
-
-    console.debug("[eCFP compose/outlook] recipients:", recipientCount, "bodyLen:", bodyLen, "attachMB:", attachMB);
-    return { subject: "(composing)", senderDomain: "", recipientCount, sizeMB, isIntranet };
-  } catch (_) {
-    return null;
-  }
+  const draft = findOutlookDraft();
+  if (!draft) return null;
+  const { root, body } = draft;
+  return buildMeta(
+    outlookOwnAddress(root),
+    outlookRecipients(root, body, ""),
+    (body?.textContent ?? "").length,
+    outlookAttachmentMB(root, body),
+  );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// §4  CONTENT SCRIPT — orchestration
+// §7  ORCHESTRATION
 // ═══════════════════════════════════════════════════════════════════════════════
 
-type EmailClient = "gmail" | "outlook";
+const isGmail = window.location.hostname === "mail.google.com";
 
-function detectClient(): EmailClient {
-  return window.location.hostname === "mail.google.com" ? "gmail" : "outlook";
-}
+const DEBOUNCE_MS = 600;   // let a burst of page changes settle
+const MAX_WAIT_MS = 1500;  // but never wait longer than this
+const POLL_MS     = 1500;
 
-const client: EmailClient = detectClient();
-
-// ── Compose mode state ────────────────────────────────────────────────────────
-
-let composeMode = false;
-let composePollTimer: ReturnType<typeof setInterval> | null = null;
-
-function detectComposeOpen(): boolean {
-  if (client === "gmail") return findGmailComposeDialog() !== null;
-  return findOutlookComposeDialog() !== null;
-}
-
-function extractCompose(): EmailMeta | null {
-  if (client === "gmail") return extractGmailCompose();
-  return extractOutlookCompose();
-}
-
+/** In compose mode the widget moves left, because Gmail's compose window opens bottom-right. */
 function setWidgetSide(side: "left" | "right"): void {
-  if (!widgetEl) return;
-  if (side === "left") {
-    widgetEl.style.right = "auto";
-    widgetEl.style.left  = "20px";
-  } else {
-    widgetEl.style.left  = "auto";
-    widgetEl.style.right = "20px";
-  }
+  if (!widgetEl || widgetEl.dataset.side === side) return;
+  widgetEl.dataset.side = side;
+  widgetEl.style.left  = side === "left" ? "20px" : "auto";
+  widgetEl.style.right = side === "left" ? "auto" : "20px";
 }
 
-function stopComposeMode(): void {
-  composeMode = false;
-  if (composePollTimer !== null) {
-    clearInterval(composePollTimer);
-    composePollTimer = null;
-  }
-  setWidgetSide("right");
-  scheduleRecalc();
-}
-
-function startComposeMode(): void {
-  if (composeMode) return;
-  composeMode = true;
-  // Move widget to left so Gmail's compose window (bottom-right) doesn't cover it
-  setWidgetSide("left");
-
-  composePollTimer = setInterval(() => {
-    if (!widgetEl || widgetDismissed) return;
-
-    const meta = extractCompose();
-    if (!meta) {
-      // Compose window closed — back to read mode
-      stopComposeMode();
-      return;
-    }
-
-    const result = calcFootprint({
-      sizeMB:         meta.sizeMB,
-      recipientCount: meta.recipientCount,
-      isIntranet:     meta.isIntranet,
-    });
-    updateWidget(widgetEl, result, true);
-  }, 1500);
-}
-
-// ── Read mode ─────────────────────────────────────────────────────────────────
-
-function extractAndCalculate(): void {
-  if (!widgetEl) return;
-  if (widgetDismissed) return;
-  // Don't overwrite compose mode mid-poll
-  if (composeMode) return;
-
-  showCalculating(widgetEl);
-
+/**
+ * Reads the page and updates the widget. Compose or read mode is worked out from
+ * the page every time instead of being remembered, so it cannot get stuck.
+ */
+function refresh(): void {
+  if (!widgetEl || widgetDismissed) return;
   try {
-    const meta: EmailMeta | null =
-      client === "gmail" ? extractGmail() : extractOutlook();
-
-    if (!meta) {
-      showError(widgetEl, "Unable to read email");
-      return;
+    const draft = isGmail ? extractGmailCompose() : extractOutlookCompose();
+    const meta  = draft ?? (isGmail ? extractGmail() : extractOutlook());
+    setWidgetSide(draft ? "left" : "right");
+    if (meta) {
+      renderResult(calcFootprint(meta), meta.attachmentMB, draft !== null);
+    } else {
+      render([{ cls: "ecfp-idle", text: "Open an email to see its footprint" }]);
     }
-
-    const result = calcFootprint({
-      sizeMB:         meta.sizeMB,
-      recipientCount: meta.recipientCount,
-      isIntranet:     meta.isIntranet,
-    });
-    updateWidget(widgetEl, result, false);
-  } catch (err) {
-    showError(widgetEl, "Unable to read email");
-    console.debug("[eCFP] extraction error:", err);
+  } catch (_) {
+    render([{ cls: "ecfp-error-msg", text: "Unable to read email" }]);
   }
 }
 
-// ── Debounced MutationObserver ────────────────────────────────────────────────
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let firstRequestAt = 0;
 
-let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-
-function scheduleRecalc(): void {
-  if (debounceTimer !== null) clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => {
-    debounceTimer = null;
-    extractAndCalculate();
-  }, 600);
+/**
+ * Debounce with a maximum wait. A plain debounce restarts on every change, so a
+ * page that never goes quiet would keep the previous email's number on screen.
+ */
+function scheduleRefresh(): void {
+  const now = Date.now();
+  if (refreshTimer === null) firstRequestAt = now;
+  else clearTimeout(refreshTimer);
+  const wait = Math.max(0, Math.min(DEBOUNCE_MS, firstRequestAt + MAX_WAIT_MS - now));
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    refresh();
+  }, wait);
 }
-
-const observer = new MutationObserver(() => {
-  if (!composeMode && detectComposeOpen()) {
-    startComposeMode();
-    return;
-  }
-  if (!composeMode) {
-    scheduleRecalc();
-  }
-});
-
-observer.observe(document.body, { childList: true, subtree: true });
-
-window.addEventListener("hashchange", () => { if (!composeMode) scheduleRecalc(); });
-window.addEventListener("popstate",   () => { if (!composeMode) scheduleRecalc(); });
-
-// Belt-and-suspenders: click listener on the Compose button.
-// MutationObserver can miss the opening if Gmail builds compose across many
-// rapid mutations before the subject input lands in the DOM.
-document.addEventListener("click", (e) => {
-  if (composeMode) return;
-  const target = e.target as HTMLElement;
-  const isComposeClick =
-    !!target.closest(".T-I-KE") ||                          // Gmail Compose button
-    !!target.closest("[aria-label*='Compose']") ||
-    !!target.closest("[data-tooltip*='Compose']") ||
-    !!target.closest("[aria-label*='New message']") ||       // Outlook New message
-    !!target.closest("[data-testid*='compose']");
-  if (isComposeClick) {
-    // Wait 600ms for Gmail/Outlook to finish building the compose DOM
-    setTimeout(() => {
-      if (!composeMode && detectComposeOpen()) {
-        startComposeMode();
-      }
-    }, 600);
-  }
-}, true); // capture phase so we see it before Gmail's own handlers
-
-// Safety net poll: catches cases where neither the observer nor click listener
-// fired (e.g. compose opened via keyboard shortcut 'c', mailto: link, etc.)
-setInterval(() => {
-  if (!composeMode && detectComposeOpen()) {
-    startComposeMode();
-  } else if (composeMode && !detectComposeOpen()) {
-    stopComposeMode();
-  }
-}, 2000);
-
-// ── Init ──────────────────────────────────────────────────────────────────────
 
 function init(): void {
   if (document.getElementById(WIDGET_ID)) return;
-
   widgetEl = createWidget();
+  refresh();
 
-  // Check for compose immediately on load (e.g. mailto: link opened directly)
-  if (detectComposeOpen()) {
-    startComposeMode();
-  } else {
-    extractAndCalculate();
-  }
+  // Ignore our own changes, otherwise every render would trigger the next one
+  new MutationObserver((records) => {
+    if (records.some((r) => !widgetEl?.contains(r.target))) scheduleRefresh();
+  }).observe(document.body, { childList: true, subtree: true });
+
+  window.addEventListener("hashchange", scheduleRefresh);
+  window.addEventListener("popstate", scheduleRefresh);
+
+  // The observer does not see typing or elements shown/hidden by style alone.
+  // Polling covers both, and an unchanged result writes nothing to the page.
+  setInterval(refresh, POLL_MS);
+
+  // Sent by background.ts when the toolbar icon is clicked
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.type === "ECFP_TOGGLE_WIDGET") setWidgetHidden(!widgetDismissed);
+  });
 }
 
 if (document.readyState === "loading") {
